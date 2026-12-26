@@ -9,11 +9,15 @@ import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     private val channelName = "app.fluxtorrent/intents"
     private var channel: MethodChannel? = null
     private var pendingPayload: Map<String, Any>? = null
+    private val bgExec = Executors.newSingleThreadExecutor()
+    private var lastDownloadedApk: File? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -22,7 +26,6 @@ class MainActivity : FlutterActivity() {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 42)
             }
         }
-        // Auto-start the embedded on-device BitTorrent engine immediately on launch!
         try {
             TorrentService.start(this)
         } catch (_: Throwable) {
@@ -51,6 +54,91 @@ class MainActivity : FlutterActivity() {
                             "lastError" to (TorrentService.lastError ?: "")
                         )
                     )
+                }
+                "getAppVersion" -> {
+                    result.success(AppUpdater.currentVersionName(this))
+                }
+                "checkForUpdate" -> {
+                    val token = call.argument<String>("token")
+                    bgExec.execute {
+                        val info = AppUpdater.checkLatestRelease(this, token)
+                        runOnUiThread { result.success(info) }
+                    }
+                }
+                "downloadAndInstallUpdate" -> {
+                    val url = call.argument<String>("url") ?: ""
+                    val fileName = call.argument<String>("fileName") ?: "FluxTorrent-update.apk"
+                    val token = call.argument<String>("token")
+                    if (url.isBlank()) {
+                        result.error("INVALID_URL", "Download URL is empty", null)
+                        return@setMethodCallHandler
+                    }
+                    bgExec.execute {
+                        try {
+                            val apk = AppUpdater.downloadApk(
+                                this,
+                                url,
+                                fileName,
+                                token
+                            ) { progress, downloaded, total ->
+                                runOnUiThread {
+                                    channel?.invokeMethod(
+                                        "onUpdateProgress",
+                                        mapOf(
+                                            "progress" to progress,
+                                            "downloaded" to downloaded,
+                                            "total" to total
+                                        )
+                                    )
+                                }
+                            }
+                            lastDownloadedApk = apk
+                            runOnUiThread {
+                                val status = try {
+                                    AppUpdater.launchInstaller(this, apk)
+                                } catch (e: Exception) {
+                                    "error:${e.message}"
+                                }
+                                result.success(
+                                    mapOf(
+                                        "ok" to true,
+                                        "path" to apk.absolutePath,
+                                        "installStatus" to status
+                                    )
+                                )
+                            }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("DOWNLOAD_FAILED", e.message ?: "Download failed", null)
+                            }
+                        }
+                    }
+                }
+                "installDownloadedApk" -> {
+                    val path = call.argument<String>("path")
+                    val apk = if (!path.isNullOrBlank()) File(path) else lastDownloadedApk
+                    if (apk == null || !apk.exists()) {
+                        result.error("NO_APK", "No downloaded APK found", null)
+                    } else {
+                        try {
+                            result.success(AppUpdater.launchInstaller(this, apk))
+                        } catch (e: Exception) {
+                            result.error("INSTALL_ERROR", e.message, null)
+                        }
+                    }
+                }
+                "openUrl" -> {
+                    val url = call.argument<String>("url") ?: ""
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("OPEN_ERROR", e.message, null)
+                        }
+                    } else {
+                        result.error("INVALID_URL", "Invalid URL", null)
+                    }
                 }
                 else -> result.notImplemented()
             }

@@ -37,7 +37,7 @@ import java.util.regex.Pattern
 
 class TorrentEngine(private val context: Context) {
     companion object {
-        const val ENGINE_VERSION = "1.1.2-android"
+        const val ENGINE_VERSION = "1.2.0-android"
         const val LOCAL_PORT = 18080
         private const val DHT_BOOTSTRAP_NODES =
             "dht.libtorrent.org:25401,router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.aelitis.com:6881"

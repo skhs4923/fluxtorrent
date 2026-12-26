@@ -3,8 +3,10 @@ import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_client.dart';
+import 'app_bridge.dart';
 import 'format.dart';
 import 'models.dart';
 import 'screens/detail_screen.dart';
@@ -76,7 +78,7 @@ class HomeShell extends StatefulWidget {
 }
 
 class _HomeShellState extends State<HomeShell> {
-  static const _intentChannel = MethodChannel('app.fluxtorrent/intents');
+  static const _intentChannel = AppBridge.channel;
 
   FluxApiClient? _api;
   StateSnapshot? _snap;
@@ -86,6 +88,7 @@ class _HomeShellState extends State<HomeShell> {
   String _statusFilter = 'all';
   String _query = '';
   Timer? _pollTimer;
+  Map<String, dynamic>? _updateBanner;
 
   @override
   void initState() {
@@ -100,6 +103,7 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Future<void> _init() async {
+    AppBridge.init();
     final api = await FluxApiClient.load();
     if (!mounted) return;
     setState(() => _api = api);
@@ -115,14 +119,25 @@ class _HomeShellState extends State<HomeShell> {
       if (mounted && _startingEngine) setState(() => _startingEngine = false);
     });
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
+    _silentUpdateCheck();
+  }
+
+  Future<void> _silentUpdateCheck() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final tok = prefs.getString('flux_github_token') ?? '';
+      final res = await _intentChannel.invokeMethod<Map<dynamic, dynamic>>(
+        'checkForUpdate',
+        {'token': tok},
+      );
+      if (res != null && res['isUpdateAvailable'] == true && mounted) {
+        setState(() => _updateBanner = Map<String, dynamic>.from(res));
+      }
+    } catch (_) {}
   }
 
   void _setupIntents() {
-    _intentChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onIntent' && call.arguments is Map) {
-        await _handleIncomingIntent(Map<dynamic, dynamic>.from(call.arguments as Map));
-      }
-    });
+    AppBridge.onIncomingIntent = _handleIncomingIntent;
     _intentChannel.invokeMethod('getInitialIntent').then((payload) {
       if (payload is Map) {
         _handleIncomingIntent(Map<dynamic, dynamic>.from(payload));
@@ -372,6 +387,26 @@ class _HomeShellState extends State<HomeShell> {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 92),
         children: [
+          if (_updateBanner != null)
+            Card(
+              color: const Color(0x2610B981),
+              child: ListTile(
+                leading: const Icon(Icons.system_update_rounded, color: Color(0xFF6EE7B7)),
+                title: Text(
+                  'Update available: ${_updateBanner!['latestTag']}',
+                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                ),
+                subtitle: const Text(
+                  'Tap Update to download & install right in the app.',
+                  style: TextStyle(fontSize: 11, color: Color(0xFFA7F3D0)),
+                ),
+                trailing: FilledButton(
+                  style: FilledButton.styleFrom(backgroundColor: const Color(0xFF10B981)),
+                  onPressed: () => setState(() => _tab = 2),
+                  child: const Text('Update'),
+                ),
+              ),
+            ),
           if (_error != null && _startingEngine && api.isStandalone)
             const Card(
               color: Color(0x1F38BDF8),
