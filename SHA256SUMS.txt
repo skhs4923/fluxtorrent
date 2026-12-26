@@ -1,0 +1,3 @@
+1b5ea399f36e7eca5038e332fcbd21693e01a4cc0d39e22cef8bd4c009830521  FluxTorrent-arm64-release.apk
+88118116c471e64a1be9f52dc71c0198bf954eb316742ce31e0a21ae28b7b7c2  fluxtorrent-engine-linux-amd64
+9fd0c14744172be63377c078020cdbe9fd062e07ff71c7edd2fa3eea2eb8e118  fluxtorrent-engine-linux-arm64
