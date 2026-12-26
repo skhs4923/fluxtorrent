@@ -1,0 +1,1 @@
+1bca91021aaeb1792b64defb2fb2b0c1637e65c181ad2bcbc63903652d13508c  FluxTorrent-v1.1.2-standalone-arm64.apk
