@@ -11,6 +11,7 @@ import org.libtorrent4j.AnnounceEntry
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionHandle
 import org.libtorrent4j.SessionManager
+import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
 import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
@@ -36,8 +37,10 @@ import java.util.regex.Pattern
 
 class TorrentEngine(private val context: Context) {
     companion object {
-        const val ENGINE_VERSION = "1.1.0-android"
+        const val ENGINE_VERSION = "1.1.2-android"
         const val LOCAL_PORT = 18080
+        private const val DHT_BOOTSTRAP_NODES =
+            "dht.libtorrent.org:25401,router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.aelitis.com:6881"
     }
 
     data class Meta(
@@ -153,7 +156,7 @@ class TorrentEngine(private val context: Context) {
             }
         })
 
-        session.start()
+        session.start(SessionParams(buildSettingsPack()))
         applySettingsToSession()
         restoreTorrents()
 
@@ -199,12 +202,12 @@ class TorrentEngine(private val context: Context) {
         }
         val dl = formatRate(session.downloadRate().toDouble())
         val ul = formatRate(session.uploadRate().toDouble())
-        return if (handles.isEmpty()) "Ready — on-device engine active"
-        else "↓ $dl · ↑ $ul · $active active (${handles.size} total)"
+        val dht = try { session.dhtNodes() } catch (_: Exception) { 0L }
+        return if (handles.isEmpty()) "Ready · DHT $dht nodes"
+        else "↓ $dl · ↑ $ul · $active active · DHT $dht"
     }
 
-    private fun applySettingsToSession() {
-        if (!session.isRunning) return
+    private fun buildSettingsPack(): SettingsPack {
         val s = synchronized(settingsLock) { JSONObject(settings.toString()) }
         val sp = SettingsPack()
         val alt = s.optBoolean("altSpeedEnabled", false)
@@ -212,7 +215,50 @@ class TorrentEngine(private val context: Context) {
         val ulCap = if (alt) s.optLong("altUploadLimitBps", 0) else s.optLong("uploadLimitBps", 0)
         sp.downloadRateLimit(dlCap.coerceAtLeast(0).toInt())
         sp.uploadRateLimit(ulCap.coerceAtLeast(0).toInt())
-        sp.connectionsLimit(s.optInt("maxConnsPerTorrent", 80).coerceAtLeast(10) * 4)
+
+        // High-speed peer & tracker discovery (major speedup on magnets & LTE/5G/Wi-Fi).
+        val maxPerTorrent = s.optInt("maxConnsPerTorrent", 120).coerceAtLeast(40)
+        sp.connectionsLimit((maxPerTorrent * 5).coerceIn(250, 1000))
+        sp.setInteger(settings_pack.int_types.connection_speed.swigValue(), 100)
+        sp.setInteger(settings_pack.int_types.active_downloads.swigValue(), s.optInt("maxActiveDownloads", 10).coerceAtLeast(5))
+        sp.setInteger(settings_pack.int_types.active_seeds.swigValue(), s.optInt("maxActiveUploads", 10).coerceAtLeast(5))
+        sp.setInteger(settings_pack.int_types.active_limit.swigValue(), 25)
+        sp.setInteger(settings_pack.int_types.unchoke_slots_limit.swigValue(), 12)
+        sp.setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.allow_multiple_connections_per_ip.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.rate_limit_ip_overhead.swigValue(), false)
+        sp.setBoolean(settings_pack.bool_types.strict_end_game_mode.swigValue(), true)
+        sp.setBoolean(settings_pack.bool_types.no_atime_storage.swigValue(), true)
+
+        // Larger queues, socket buffers & async I/O threads for high-bandwidth links.
+        sp.setInteger(settings_pack.int_types.max_out_request_queue.swigValue(), 2000)
+        sp.setInteger(settings_pack.int_types.max_allowed_in_request_queue.swigValue(), 1000)
+        sp.setInteger(settings_pack.int_types.request_queue_time.swigValue(), 5)
+        sp.setInteger(settings_pack.int_types.recv_socket_buffer_size.swigValue(), 1024 * 1024)
+        sp.setInteger(settings_pack.int_types.send_socket_buffer_size.swigValue(), 512 * 1024)
+        sp.setInteger(settings_pack.int_types.max_peer_recv_buffer_size.swigValue(), 4 * 1024 * 1024)
+        sp.setInteger(settings_pack.int_types.aio_threads.swigValue(), 8)
+        sp.setInteger(settings_pack.int_types.max_queued_disk_bytes.swigValue(), 4 * 1024 * 1024)
+
+        // Prefer TCP over uTP when mixed (reduces mobile carrier UDP shaping / CGNAT stalls).
+        sp.setInteger(
+            settings_pack.int_types.mixed_mode_algorithm.swigValue(),
+            settings_pack.bandwidth_mixed_algo_t.prefer_tcp.swigValue()
+        )
+
+        // Protocol encryption / obfuscation to reduce ISP throttling.
+        val encPolicy = when (s.optString("encryptionMode", "prefer")) {
+            "require" -> settings_pack.enc_policy.pe_forced.swigValue()
+            "disable" -> settings_pack.enc_policy.pe_disabled.swigValue()
+            else -> settings_pack.enc_policy.pe_enabled.swigValue()
+        }
+        sp.setInteger(settings_pack.int_types.in_enc_policy.swigValue(), encPolicy)
+        sp.setInteger(settings_pack.int_types.out_enc_policy.swigValue(), encPolicy)
+        sp.setBoolean(settings_pack.bool_types.prefer_rc4.swigValue(), encPolicy != settings_pack.enc_policy.pe_disabled.swigValue())
+
+        // DHT bootstrap routers & transport toggles.
+        sp.setString(settings_pack.string_types.dht_bootstrap_nodes.swigValue(), DHT_BOOTSTRAP_NODES)
         sp.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), s.optBoolean("dhtEnabled", true))
         sp.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), s.optBoolean("pexEnabled", true))
         sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
@@ -223,8 +269,13 @@ class TorrentEngine(private val context: Context) {
         sp.setBoolean(settings_pack.bool_types.enable_incoming_utp.swigValue(), utp)
         sp.setBoolean(settings_pack.bool_types.enable_outgoing_tcp.swigValue(), tcp)
         sp.setBoolean(settings_pack.bool_types.enable_incoming_tcp.swigValue(), tcp)
+        return sp
+    }
+
+    private fun applySettingsToSession() {
+        if (!session.isRunning) return
         try {
-            session.applySettings(sp)
+            session.applySettings(buildSettingsPack())
         } catch (_: Exception) {
         }
     }
