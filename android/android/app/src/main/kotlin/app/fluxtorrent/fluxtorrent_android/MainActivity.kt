@@ -1,7 +1,10 @@
 package app.fluxtorrent.fluxtorrent_android
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -12,15 +15,37 @@ class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
     private var pendingPayload: Map<String, Any>? = null
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 42)
+            }
+        }
+        // Auto-start the embedded on-device BitTorrent engine immediately on launch!
+        TorrentService.start(this)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         channel?.setMethodCallHandler { call, result ->
-            if (call.method == "getInitialIntent") {
-                result.success(pendingPayload)
-                pendingPayload = null
-            } else {
-                result.notImplemented()
+            when (call.method) {
+                "getInitialIntent" -> {
+                    result.success(pendingPayload)
+                    pendingPayload = null
+                }
+                "ensureEngineStarted" -> {
+                    TorrentService.start(this)
+                    result.success(
+                        mapOf(
+                            "url" to "http://127.0.0.1:${TorrentEngine.LOCAL_PORT}",
+                            "running" to (TorrentService.engineInstance?.isStarted == true),
+                            "downloadDir" to (TorrentService.engineInstance?.downloadDir?.absolutePath ?: "")
+                        )
+                    )
+                }
+                else -> result.notImplemented()
             }
         }
         handleIntent(intent)

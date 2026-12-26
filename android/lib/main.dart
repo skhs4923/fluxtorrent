@@ -46,9 +46,21 @@ class FluxTorrentApp extends StatelessWidget {
             side: const BorderSide(color: Color(0xFF1E2A45)),
           ),
         ),
-        navigationBarTheme: const NavigationBarThemeData(
-          backgroundColor: Color(0xFF0E1424),
-          indicatorColor: Color(0x2638BDF8),
+        navigationBarTheme: NavigationBarThemeData(
+          backgroundColor: const Color(0xFF0E1424),
+          indicatorColor: const Color(0x2E38BDF8),
+          iconTheme: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return const IconThemeData(color: Color(0xFF38BDF8), size: 24);
+            }
+            return const IconThemeData(color: Color(0xFF8EA0C3), size: 22);
+          }),
+          labelTextStyle: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return const TextStyle(color: Color(0xFF7DD3FC), fontWeight: FontWeight.w600, fontSize: 12);
+            }
+            return const TextStyle(color: Color(0xFF8EA0C3), fontSize: 12);
+          }),
         ),
       ),
       home: const HomeShell(),
@@ -69,6 +81,7 @@ class _HomeShellState extends State<HomeShell> {
   FluxApiClient? _api;
   StateSnapshot? _snap;
   String? _error;
+  bool _startingEngine = true;
   int _tab = 0;
   String _statusFilter = 'all';
   String _query = '';
@@ -90,8 +103,17 @@ class _HomeShellState extends State<HomeShell> {
     final api = await FluxApiClient.load();
     if (!mounted) return;
     setState(() => _api = api);
+    if (api.isStandalone) {
+      try {
+        await _intentChannel.invokeMethod('ensureEngineStarted');
+      } catch (_) {}
+    }
     _setupIntents();
     await _refresh();
+    // Give the embedded native engine a short grace period on cold boot.
+    Future.delayed(const Duration(seconds: 6), () {
+      if (mounted && _startingEngine) setState(() => _startingEngine = false);
+    });
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
   }
 
@@ -350,7 +372,26 @@ class _HomeShellState extends State<HomeShell> {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 92),
         children: [
-          if (_error != null)
+          if (_error != null && _startingEngine && api.isStandalone)
+            const Card(
+              color: Color(0x1F38BDF8),
+              child: Padding(
+                padding: EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                    SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'Starting on-device BitTorrent engine (libtorrent 2.1)…',
+                        style: TextStyle(fontSize: 13, color: Color(0xFF7DD3FC)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (_error != null)
             Card(
               color: const Color(0x26F43F5E),
               child: Padding(
@@ -360,8 +401,12 @@ class _HomeShellState extends State<HomeShell> {
                   children: [
                     Text('Engine offline: ${api.baseUrl}', style: const TextStyle(fontWeight: FontWeight.w600, color: Color(0xFFFDA4AF))),
                     const SizedBox(height: 4),
-                    Text('Open Settings tab to configure your FluxTorrent engine URL/token.',
-                        style: const TextStyle(fontSize: 12, color: Color(0xFFFECDD3))),
+                    Text(
+                      api.isStandalone
+                          ? 'On-device engine is still starting. Pull to refresh or restart the app.'
+                          : 'Open Settings tab to configure your FluxTorrent engine URL/token.',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFFFECDD3)),
+                    ),
                   ],
                 ),
               ),

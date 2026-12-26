@@ -9,16 +9,24 @@ import 'models.dart';
 class FluxApiClient {
   static const _urlKey = 'flux_server_url';
   static const _tokKey = 'flux_api_token';
+  static const defaultStandaloneUrl = 'http://127.0.0.1:18080';
 
   String baseUrl;
   String apiToken;
 
-  FluxApiClient({this.baseUrl = 'http://10.0.2.2:8080', this.apiToken = ''});
+  FluxApiClient({this.baseUrl = defaultStandaloneUrl, this.apiToken = ''});
+
+  bool get isStandalone => baseUrl == defaultStandaloneUrl;
 
   static Future<FluxApiClient> load() async {
     final prefs = await SharedPreferences.getInstance();
+    var saved = prefs.getString(_urlKey) ?? defaultStandaloneUrl;
+    if (saved == 'http://10.0.2.2:8080' || saved.trim().isEmpty) {
+      saved = defaultStandaloneUrl;
+      await prefs.setString(_urlKey, saved);
+    }
     return FluxApiClient(
-      baseUrl: prefs.getString(_urlKey) ?? 'http://10.0.2.2:8080',
+      baseUrl: saved,
       apiToken: prefs.getString(_tokKey) ?? '',
     );
   }
