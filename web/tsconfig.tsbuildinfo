@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/utils.ts","./src/components/AddTorrentModal.tsx","./src/components/CreateTorrentModal.tsx","./src/components/DetailDrawer.tsx","./src/components/RSSView.tsx","./src/components/SettingsModal.tsx","./src/components/SpeedGraph.tsx"],"version":"5.9.3"}

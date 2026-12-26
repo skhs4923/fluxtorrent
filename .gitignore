@@ -1,0 +1,28 @@
+# Runtime state & downloads
+.runtime/
+downloads/
+state/
+config.json
+
+# Binaries (published via GitHub Releases)
+engine/fluxtorrent-engine
+engine/fluxtorrent-engine-*
+
+# Web dependencies & build output
+web/node_modules/
+web/dist/
+
+# Flutter / Android build artifacts
+android/.dart_tool/
+android/.flutter-plugins*
+android/.packages
+android/build/
+android/android/.gradle/
+android/android/local.properties
+android/android/app/debug/
+android/android/app/profile/
+android/android/app/release/
+*.apk
+*.aab
+*.log
+.DS_Store
