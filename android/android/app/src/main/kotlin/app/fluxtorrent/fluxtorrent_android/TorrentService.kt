@@ -11,12 +11,14 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 class TorrentService : Service() {
     companion object {
+        private const val TAG = "FluxTorrentService"
         const val CHANNEL_ID = "fluxtorrent_engine"
         const val NOTIF_ID = 1001
         const val ACTION_START = "app.fluxtorrent.action.START"
@@ -30,6 +32,10 @@ class TorrentService : Service() {
         var serverInstance: LocalApiServer? = null
             private set
 
+        @Volatile
+        var lastError: String? = null
+            private set
+
         fun start(context: Context) {
             val intent = Intent(context, TorrentService::class.java).apply { action = ACTION_START }
             try {
@@ -38,9 +44,14 @@ class TorrentService : Service() {
                 } else {
                     context.startService(intent)
                 }
-            } catch (_: Exception) {
-                // Fallback for restricted background starts
-                try { context.startService(intent) } catch (_: Exception) {}
+            } catch (t: Throwable) {
+                Log.w(TAG, "startForegroundService failed, trying startService", t)
+                try {
+                    context.startService(intent)
+                } catch (t2: Throwable) {
+                    lastError = "${t2.javaClass.simpleName}: ${t2.message}"
+                    Log.e(TAG, "startService failed", t2)
+                }
             }
         }
     }
@@ -52,38 +63,56 @@ class TorrentService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
-        val eng = engineInstance ?: TorrentEngine(applicationContext).also { engineInstance = it }
-        val srv = serverInstance ?: LocalApiServer(eng, TorrentEngine.LOCAL_PORT).also { serverInstance = it }
-
-        val notif = buildNotification("Starting on-device BitTorrent engine…")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        try {
+            createChannel()
+            val notif = buildNotification("Starting on-device BitTorrent engine…")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.e(TAG, "startForeground failed", t)
         }
 
-        // Start native engine + local API server off the main thread.
+        // Construct and start native libtorrent4j engine + local API server strictly off the main thread.
+        // Catch Throwable (not just Exception) so native Errors never crash the Activity.
         Executors.newSingleThreadExecutor().execute {
             try {
+                val eng = engineInstance ?: TorrentEngine(applicationContext).also { engineInstance = it }
+                val srv = serverInstance ?: LocalApiServer(eng, TorrentEngine.LOCAL_PORT).also { serverInstance = it }
                 eng.start()
                 srv.start()
-            } catch (_: Exception) {
+                lastError = null
+            } catch (t: Throwable) {
+                lastError = "${t.javaClass.simpleName}: ${t.message}"
+                Log.e(TAG, "Engine startup failed", t)
             }
         }
 
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FluxTorrent::EngineLock")?.apply {
-            setReferenceCounted(false)
-            acquire(60 * 60 * 1000L) // renew/timeout safe 1h lock
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FluxTorrent::EngineLock")?.apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "WakeLock failed", t)
         }
 
         notifTimer = Executors.newSingleThreadScheduledExecutor().also { exec ->
             exec.scheduleAtFixedRate({
                 try {
+                    val eng = engineInstance
+                    val text = when {
+                        lastError != null -> "Engine error: $lastError"
+                        eng != null && eng.isStarted -> eng.notificationSummary()
+                        else -> "Starting on-device BitTorrent engine…"
+                    }
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    nm.notify(NOTIF_ID, buildNotification(eng.notificationSummary()))
-                } catch (_: Exception) {
+                    nm.notify(NOTIF_ID, buildNotification(text))
+                } catch (_: Throwable) {
                 }
             }, 3, 3, TimeUnit.SECONDS)
         }
@@ -100,13 +129,13 @@ class TorrentService : Service() {
     override fun onDestroy() {
         notifTimer?.shutdownNow()
         notifTimer = null
-        try { serverInstance?.stop() } catch (_: Exception) {}
-        try { engineInstance?.stop() } catch (_: Exception) {}
+        try { serverInstance?.stop() } catch (_: Throwable) {}
+        try { engineInstance?.stop() } catch (_: Throwable) {}
         serverInstance = null
         engineInstance = null
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         super.onDestroy()
     }

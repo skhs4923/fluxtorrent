@@ -23,7 +23,10 @@ class MainActivity : FlutterActivity() {
             }
         }
         // Auto-start the embedded on-device BitTorrent engine immediately on launch!
-        TorrentService.start(this)
+        try {
+            TorrentService.start(this)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -36,12 +39,16 @@ class MainActivity : FlutterActivity() {
                     pendingPayload = null
                 }
                 "ensureEngineStarted" -> {
-                    TorrentService.start(this)
+                    try {
+                        TorrentService.start(this)
+                    } catch (_: Throwable) {
+                    }
                     result.success(
                         mapOf(
                             "url" to "http://127.0.0.1:${TorrentEngine.LOCAL_PORT}",
                             "running" to (TorrentService.engineInstance?.isStarted == true),
-                            "downloadDir" to (TorrentService.engineInstance?.downloadDir?.absolutePath ?: "")
+                            "downloadDir" to (TorrentService.engineInstance?.downloadDir?.absolutePath ?: ""),
+                            "lastError" to (TorrentService.lastError ?: "")
                         )
                     )
                 }
