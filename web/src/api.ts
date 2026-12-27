@@ -185,4 +185,14 @@ export const api = {
     req<RSSPreviewItem[]>(`/api/rss/${encodeURIComponent(id)}/check?autoAdd=${autoAdd}`, {
       method: 'POST',
     }),
+
+  search: (query: string, source = 'all', category = 'all', limit = 40) => {
+    const params = new URLSearchParams({
+      q: query,
+      source,
+      category,
+      limit: String(limit),
+    });
+    return req<import('./types').SearchResult[]>(`/api/search?${params.toString()}`);
+  },
 };

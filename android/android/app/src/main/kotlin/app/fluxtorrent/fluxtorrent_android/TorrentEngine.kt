@@ -29,19 +29,23 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 class TorrentEngine(private val context: Context) {
     companion object {
-        const val ENGINE_VERSION = "1.2.0-android"
+        const val ENGINE_VERSION = "1.3.0-android"
         const val LOCAL_PORT = 18080
         private const val DHT_BOOTSTRAP_NODES =
             "dht.libtorrent.org:25401,router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.aelitis.com:6881"
     }
+
+    private data class CachedSearchFeed(val fetchedAtMs: Long, val items: List<JSONObject>)
 
     data class Meta(
         var infoHash: String,
@@ -79,6 +83,7 @@ class TorrentEngine(private val context: Context) {
     private var startedAt = System.currentTimeMillis() / 1000L
     private var scheduler: ScheduledExecutorService? = null
     private val ioExec = Executors.newCachedThreadPool()
+    private val searchCache = ConcurrentHashMap<String, CachedSearchFeed>()
 
     @Volatile
     var isStarted = false
@@ -889,6 +894,296 @@ class TorrentEngine(private val context: Context) {
     }
 
     private fun safeNextText(p: XmlPullParser): String = try { p.nextText() ?: "" } catch (_: Exception) { "" }
+
+    fun searchTorrents(query: String, source: String, category: String, limit: Int): JSONArray {
+        val q = query.trim()
+        val src = source.trim().lowercase().ifEmpty { "all" }
+        val cat = category.trim().lowercase().ifEmpty { "all" }
+        val lim = if (limit <= 0 || limit > 100) 40 else limit
+
+        val futures = mutableListOf<Future<List<JSONObject>>>()
+        if (src == "all" || src == "archive") {
+            futures.add(ioExec.submit<List<JSONObject>> {
+                try { searchInternetArchive(q, cat, lim) } catch (_: Exception) { emptyList() }
+            })
+        }
+        if (src == "all" || src == "academic") {
+            futures.add(ioExec.submit<List<JSONObject>> {
+                try { searchAcademicTorrents(q, cat) } catch (_: Exception) { emptyList() }
+            })
+        }
+        if (src == "all" || src == "linuxtracker") {
+            futures.add(ioExec.submit<List<JSONObject>> {
+                try { searchLinuxTracker(q, cat) } catch (_: Exception) { emptyList() }
+            })
+        }
+
+        val combined = mutableListOf<JSONObject>()
+        for (f in futures) {
+            try {
+                combined.addAll(f.get(15, TimeUnit.SECONDS))
+            } catch (_: Exception) {
+            }
+        }
+
+        val seen = HashSet<String>()
+        val filtered = mutableListOf<JSONObject>()
+        for (it in combined) {
+            val tUrl = it.optString("torrentUrl", "")
+            val mag = it.optString("magnetUri", "")
+            if (tUrl.isEmpty() && mag.isEmpty()) continue
+            val key = it.optString("infoHash", "").ifEmpty { tUrl }.lowercase()
+            if (!seen.add(key)) continue
+            filtered.add(it)
+        }
+
+        filtered.sortWith { a, b ->
+            val dlCmp = b.optLong("downloads", 0L).compareTo(a.optLong("downloads", 0L))
+            if (dlCmp != 0) dlCmp else b.optLong("size", 0L).compareTo(a.optLong("size", 0L))
+        }
+
+        val out = JSONArray()
+        val count = minOf(filtered.size, lim)
+        for (i in 0 until count) out.put(filtered[i])
+        return out
+    }
+
+    private fun searchInternetArchive(query: String, category: String, limit: Int): List<JSONObject> {
+        val rows = minOf(limit, 30)
+        val clauses = mutableListOf("format:\"Archive BitTorrent\"", "NOT mediatype:collection")
+        if (query.isNotEmpty()) {
+            val safe = query.replace("\"", " ")
+            clauses.add("title:($safe)")
+        }
+        when (category) {
+            "software", "iso", "linux" -> clauses.add("mediatype:software")
+            "movies", "video" -> clauses.add("mediatype:movies")
+            "audio", "music" -> clauses.add("mediatype:audio")
+            "books", "texts" -> clauses.add("mediatype:texts")
+            "datasets", "courses" -> clauses.add("mediatype:data")
+        }
+        val qEnc = URLEncoder.encode(clauses.joinToString(" AND "), "UTF-8")
+        val apiUrl = "https://archive.org/advancedsearch.php?q=$qEnc" +
+            "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=item_size&fl%5B%5D=mediatype&fl%5B%5D=downloads&fl%5B%5D=date" +
+            "&sort%5B%5D=downloads+desc&rows=$rows&output=json"
+        val body = httpGetLimited(apiUrl, 4 * 1024 * 1024)
+        val root = JSONObject(String(body, Charsets.UTF_8))
+        val docs = root.optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
+
+        val out = mutableListOf<JSONObject>()
+        for (i in 0 until docs.length()) {
+            val d = docs.optJSONObject(i) ?: continue
+            val id = d.optString("identifier", "").trim()
+            if (id.isEmpty()) continue
+            val title = d.optString("title", "").trim().ifEmpty { id }
+            val esc = URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+            out.add(JSONObject().apply {
+                put("title", title)
+                put("source", "Internet Archive")
+                put("category", d.optString("mediatype", ""))
+                put("size", d.optLong("item_size", 0L))
+                put("downloads", d.optLong("downloads", 0L))
+                put("torrentUrl", "https://archive.org/download/$esc/${esc}_archive.torrent")
+                put("detailsUrl", "https://archive.org/details/$esc")
+                put("date", d.optString("date", ""))
+            })
+        }
+        return out
+    }
+
+    private fun searchAcademicTorrents(query: String, category: String): List<JSONObject> {
+        val items = cachedSearchFeed("academic", 30L * 60L * 1000L) {
+            val data = httpGetLimited("https://academictorrents.com/database.xml", 12 * 1024 * 1024)
+            parseAcademicXml(data)
+        }
+        return filterSearchItems(items, query, category, 25)
+    }
+
+    private fun parseAcademicXml(bytes: ByteArray): List<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        val factory = XmlPullParserFactory.newInstance()
+        val parser = factory.newPullParser()
+        parser.setInput(ByteArrayInputStream(bytes), "UTF-8")
+        var inItem = false
+        var title = ""
+        var category = ""
+        var infoHash = ""
+        var link = ""
+        var size = 0L
+        var pubDate = ""
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            val tag = parser.name?.lowercase() ?: ""
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    if (tag == "item") {
+                        inItem = true
+                        title = ""; category = ""; infoHash = ""; link = ""; size = 0L; pubDate = ""
+                    } else if (inItem) {
+                        when (tag) {
+                            "title" -> title = safeNextText(parser).trim()
+                            "category" -> category = safeNextText(parser).trim()
+                            "infohash" -> infoHash = safeNextText(parser).trim().lowercase()
+                            "link" -> link = safeNextText(parser).trim()
+                            "size" -> size = safeNextText(parser).trim().toLongOrNull() ?: 0L
+                            "pubdate" -> pubDate = safeNextText(parser).trim()
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    if (tag == "item" && inItem) {
+                        inItem = false
+                        if (infoHash.length == 40 && title.isNotEmpty()) {
+                            val dnEnc = URLEncoder.encode(title, "UTF-8")
+                            out.add(JSONObject().apply {
+                                put("title", title)
+                                put("source", "Academic Torrents")
+                                put("category", category)
+                                put("size", size)
+                                put("downloads", 0L)
+                                put("infoHash", infoHash)
+                                put("torrentUrl", "https://academictorrents.com/download/$infoHash.torrent")
+                                put("magnetUri", "magnet:?xt=urn:btih:$infoHash&dn=$dnEnc")
+                                put("detailsUrl", link)
+                                put("date", pubDate)
+                            })
+                        }
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        return out
+    }
+
+    private fun searchLinuxTracker(query: String, category: String): List<JSONObject> {
+        if (category != "all" && category != "software" && category != "iso" && category != "linux") {
+            return emptyList()
+        }
+        val items = cachedSearchFeed("linuxtracker", 10L * 60L * 1000L) {
+            val data = httpGetLimited("https://rss.linuxtracker.org/feed.xml", 4 * 1024 * 1024)
+            parseLinuxTrackerXml(data)
+        }
+        return filterSearchItems(items, query, "all", 25)
+    }
+
+    private fun parseLinuxTrackerXml(bytes: ByteArray): List<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        val factory = XmlPullParserFactory.newInstance()
+        val parser = factory.newPullParser()
+        parser.setInput(ByteArrayInputStream(bytes), "UTF-8")
+        var inItem = false
+        var title = ""
+        var link = ""
+        var guid = ""
+        var category = ""
+        var pubDate = ""
+        var enclosureUrl = ""
+        var enclosureLen = 0L
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            val tag = parser.name?.lowercase() ?: ""
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    if (tag == "item") {
+                        inItem = true
+                        title = ""; link = ""; guid = ""; category = ""; pubDate = ""
+                        enclosureUrl = ""; enclosureLen = 0L
+                    } else if (inItem) {
+                        when (tag) {
+                            "title" -> title = safeNextText(parser).trim()
+                            "link" -> link = safeNextText(parser).trim()
+                            "guid" -> guid = safeNextText(parser).trim().lowercase()
+                            "category" -> category = safeNextText(parser).trim()
+                            "pubdate" -> pubDate = safeNextText(parser).trim()
+                            "enclosure" -> {
+                                enclosureUrl = parser.getAttributeValue(null, "url")?.trim() ?: ""
+                                enclosureLen = parser.getAttributeValue(null, "length")?.trim()?.toLongOrNull() ?: 0L
+                            }
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    if (tag == "item" && inItem) {
+                        inItem = false
+                        if (enclosureUrl.isNotEmpty() && title.isNotEmpty()) {
+                            val hash = if (guid.length == 40) guid else ""
+                            out.add(JSONObject().apply {
+                                put("title", title)
+                                put("source", "LinuxTracker")
+                                put("category", category.ifEmpty { "Linux ISO" })
+                                put("size", enclosureLen)
+                                put("downloads", 0L)
+                                if (hash.isNotEmpty()) put("infoHash", hash)
+                                put("torrentUrl", enclosureUrl)
+                                put("detailsUrl", link)
+                                put("date", pubDate)
+                            })
+                        }
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        return out
+    }
+
+    private fun cachedSearchFeed(key: String, ttlMs: Long, fetch: () -> List<JSONObject>): List<JSONObject> {
+        val now = System.currentTimeMillis()
+        val cached = searchCache[key]
+        if (cached != null && (now - cached.fetchedAtMs) < ttlMs && cached.items.isNotEmpty()) {
+            return cached.items
+        }
+        val fresh = fetch()
+        if (fresh.isNotEmpty()) {
+            searchCache[key] = CachedSearchFeed(now, fresh)
+        }
+        return fresh
+    }
+
+    private fun filterSearchItems(items: List<JSONObject>, query: String, category: String, max: Int): List<JSONObject> {
+        val terms = query.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val out = mutableListOf<JSONObject>()
+        for (item in items) {
+            val hay = (item.optString("title", "") + " " + item.optString("category", "")).lowercase()
+            if (!terms.all { hay.contains(it) }) continue
+            if (category == "datasets" || category == "courses") {
+                val cLow = item.optString("category", "").lowercase()
+                if (!cLow.contains("data") && !cLow.contains("course") && !cLow.contains("paper")) continue
+            }
+            out.add(item)
+            if (out.size >= max) break
+        }
+        return out
+    }
+
+    private fun httpGetLimited(urlStr: String, maxBytes: Int): ByteArray {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 10000
+        conn.readTimeout = 12000
+        conn.setRequestProperty("User-Agent", "FluxTorrent/$ENGINE_VERSION")
+        try {
+            if (conn.responseCode >= 400) {
+                throw IllegalStateException("HTTP ${conn.responseCode} from $urlStr")
+            }
+            return conn.inputStream.use { input ->
+                val buf = ByteArray(16 * 1024)
+                val baos = java.io.ByteArrayOutputStream()
+                var total = 0
+                while (total < maxBytes) {
+                    val toRead = minOf(buf.size, maxBytes - total)
+                    val n = input.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                    total += n
+                }
+                baos.toByteArray()
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
 
     private fun restoreTorrents() {
         for ((hash, meta) in metas) {

@@ -197,4 +197,30 @@ class FluxApiClient {
     final list = jsonDecode(res.body);
     return list is List ? list.length : 0;
   }
+
+  Future<List<SearchResult>> searchTorrents(
+    String query, {
+    String source = 'all',
+    String category = 'all',
+    int limit = 40,
+  }) async {
+    final qs = Uri(queryParameters: {
+      'q': query,
+      'source': source,
+      'category': category,
+      'limit': '$limit',
+    }).query;
+    final res = await http
+        .get(_uri('/api/search?$qs'), headers: _headers())
+        .timeout(const Duration(seconds: 22));
+    if (res.statusCode >= 400) {
+      throw Exception('Search failed: HTTP ${res.statusCode}');
+    }
+    final decoded = jsonDecode(res.body.isEmpty ? '[]' : res.body);
+    if (decoded is! List) return const [];
+    return decoded
+        .whereType<Map>()
+        .map((e) => SearchResult.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
+  }
 }

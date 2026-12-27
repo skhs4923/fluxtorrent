@@ -137,6 +137,13 @@ class LocalApiServer(
                     engine.setAltSpeed(en)
                     writeJson(out, 200, JSONObject().put("enabled", en))
                 }
+                method == "GET" && path == "/api/search" -> {
+                    val q = query["q"] ?: ""
+                    val src = query["source"] ?: "all"
+                    val cat = query["category"] ?: "all"
+                    val lim = query["limit"]?.toIntOrNull() ?: 40
+                    writeJsonArray(out, 200, engine.searchTorrents(q, src, cat, lim))
+                }
                 method == "GET" && path == "/api/rss" -> writeJsonArray(out, 200, engine.listRss())
                 method == "POST" && path == "/api/rss" -> {
                     val obj = JSONObject(String(body, Charsets.UTF_8).ifBlank { "{}" })

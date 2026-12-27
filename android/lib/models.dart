@@ -323,3 +323,42 @@ class StateSnapshot {
             .toList(),
       );
 }
+
+class SearchResult {
+  final String title;
+  final String source;
+  final String category;
+  final int size;
+  final int downloads;
+  final String torrentUrl;
+  final String magnetUri;
+  final String infoHash;
+  final String detailsUrl;
+  final String date;
+
+  const SearchResult({
+    required this.title,
+    required this.source,
+    required this.category,
+    required this.size,
+    required this.downloads,
+    this.torrentUrl = '',
+    this.magnetUri = '',
+    this.infoHash = '',
+    this.detailsUrl = '',
+    this.date = '',
+  });
+
+  factory SearchResult.fromJson(Map<String, dynamic> j) => SearchResult(
+        title: j['title'] as String? ?? 'Untitled',
+        source: j['source'] as String? ?? '',
+        category: j['category'] as String? ?? '',
+        size: (j['size'] as num?)?.toInt() ?? 0,
+        downloads: (j['downloads'] as num?)?.toInt() ?? 0,
+        torrentUrl: j['torrentUrl'] as String? ?? '',
+        magnetUri: j['magnetUri'] as String? ?? '',
+        infoHash: j['infoHash'] as String? ?? '',
+        detailsUrl: j['detailsUrl'] as String? ?? '',
+        date: j['date'] as String? ?? '',
+      );
+}

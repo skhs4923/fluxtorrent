@@ -144,6 +144,19 @@ export interface RSSPreviewItem {
   alreadySeen: boolean;
 }
 
+export interface SearchResult {
+  title: string;
+  source: string;
+  category: string;
+  size: number;
+  downloads: number;
+  torrentUrl?: string;
+  magnetUri?: string;
+  infoHash?: string;
+  detailsUrl?: string;
+  date?: string;
+}
+
 export interface EngineConfig {
   dataDir: string;
   stateDir: string;

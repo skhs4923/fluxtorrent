@@ -25,7 +25,7 @@ import (
 	"fluxtorrent/internal/config"
 )
 
-const EngineVersion = "1.0.0"
+const EngineVersion = "1.3.0"
 
 type persistedTorrent struct {
 	InfoHash       string            `json:"infoHash"`

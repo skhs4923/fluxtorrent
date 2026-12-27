@@ -73,6 +73,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rss", s.auth(s.handleUpsertRSS))
 	mux.HandleFunc("DELETE /api/rss/{id}", s.auth(s.handleDeleteRSS))
 	mux.HandleFunc("POST /api/rss/{id}/check", s.auth(s.handleCheckRSS))
+	mux.HandleFunc("GET /api/search", s.auth(s.handleSearch))
 
 	// Static Web PWA fallback
 	mux.HandleFunc("/", s.handleStatic)
@@ -597,6 +598,21 @@ func (s *Server) handleCheckRSS(w http.ResponseWriter, r *http.Request) {
 	items, err := s.mgr.CheckRSSFeed(ctx, r.PathValue("id"), autoAdd)
 	if err != nil {
 		writeStatusErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	source := r.URL.Query().Get("source")
+	category := r.URL.Query().Get("category")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
+	defer cancel()
+	items, err := s.mgr.SearchTorrents(ctx, q, source, category, limit)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, items)

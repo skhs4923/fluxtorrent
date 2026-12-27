@@ -11,6 +11,7 @@ import 'format.dart';
 import 'models.dart';
 import 'screens/detail_screen.dart';
 import 'screens/rss_screen.dart';
+import 'screens/search_screen.dart';
 import 'screens/settings_screen.dart';
 
 void main() {
@@ -358,6 +359,13 @@ class _HomeShellState extends State<HomeShell> {
         index: _tab,
         children: [
           _buildTorrentsTab(api, stats, filtered),
+          SearchScreen(
+            api: api,
+            onAdded: () {
+              _refresh();
+              setState(() => _tab = 0);
+            },
+          ),
           RssScreen(api: api, feeds: _snap?.rssFeeds ?? const [], onChanged: _refresh),
           SettingsScreen(api: api, onSaved: _refresh),
         ],
@@ -374,6 +382,7 @@ class _HomeShellState extends State<HomeShell> {
         onDestinationSelected: (i) => setState(() => _tab = i),
         destinations: const [
           NavigationDestination(icon: Icon(Icons.swap_vert_rounded), label: 'Torrents'),
+          NavigationDestination(icon: Icon(Icons.travel_explore_rounded), label: 'Search'),
           NavigationDestination(icon: Icon(Icons.rss_feed), label: 'RSS'),
           NavigationDestination(icon: Icon(Icons.settings_outlined), label: 'Settings'),
         ],
@@ -402,7 +411,7 @@ class _HomeShellState extends State<HomeShell> {
                 ),
                 trailing: FilledButton(
                   style: FilledButton.styleFrom(backgroundColor: const Color(0xFF10B981)),
-                  onPressed: () => setState(() => _tab = 2),
+                  onPressed: () => setState(() => _tab = 3),
                   child: const Text('Update'),
                 ),
               ),

@@ -31,9 +31,10 @@ import { AddTorrentModal } from './components/AddTorrentModal';
 import { CreateTorrentModal } from './components/CreateTorrentModal';
 import { SettingsModal } from './components/SettingsModal';
 import { RSSView } from './components/RSSView';
+import { SearchView } from './components/SearchView';
 import { DetailDrawer } from './components/DetailDrawer';
 
-type ViewMode = 'torrents' | 'rss';
+type ViewMode = 'torrents' | 'search' | 'rss';
 type StatusFilter = 'all' | TorrentState;
 type SortKey = 'addedAt' | 'name' | 'progress' | 'totalSize' | 'downloadRate' | 'ratio';
 
@@ -363,6 +364,17 @@ export function App() {
         <div className="nav-section">
           <div className="nav-label">Tools</div>
           <button
+            className={`nav-item ${view === 'search' ? 'active' : ''}`}
+            onClick={() => {
+              setView('search');
+              setSidebarOpen(false);
+            }}
+          >
+            <span className="nav-item-left">
+              <Search size={15} /> Search Torrents
+            </span>
+          </button>
+          <button
             className={`nav-item ${view === 'rss' ? 'active' : ''}`}
             onClick={() => {
               setView('rss');
@@ -483,7 +495,9 @@ export function App() {
             <SpeedGraph history={snap?.history || []} />
           </section>
 
-          {view === 'rss' ? (
+          {view === 'search' ? (
+            <SearchView onAdded={notify} />
+          ) : view === 'rss' ? (
             <RSSView
               feeds={snap?.rssFeeds || []}
               categories={categories}
