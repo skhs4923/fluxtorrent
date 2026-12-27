@@ -150,11 +150,21 @@ export interface SearchResult {
   category: string;
   size: number;
   downloads: number;
+  seeders?: number;
   torrentUrl?: string;
   magnetUri?: string;
   infoHash?: string;
   detailsUrl?: string;
   date?: string;
+}
+
+export interface SearchIndexer {
+  id: string;
+  name: string;
+  url: string;
+  apiKey?: string;
+  type: 'torznab' | 'rss';
+  enabled: boolean;
 }
 
 export interface EngineConfig {
@@ -184,6 +194,7 @@ export interface EngineConfig {
   categories: string[];
   defaultTrackers: string[];
   rssFeeds: RSSFeed[];
+  searchIndexers?: SearchIndexer[];
   authEnabled: boolean;
   authUsername: string;
   authPassword?: string;

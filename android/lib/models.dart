@@ -330,6 +330,7 @@ class SearchResult {
   final String category;
   final int size;
   final int downloads;
+  final int seeders;
   final String torrentUrl;
   final String magnetUri;
   final String infoHash;
@@ -342,6 +343,7 @@ class SearchResult {
     required this.category,
     required this.size,
     required this.downloads,
+    this.seeders = 0,
     this.torrentUrl = '',
     this.magnetUri = '',
     this.infoHash = '',
@@ -355,6 +357,7 @@ class SearchResult {
         category: j['category'] as String? ?? '',
         size: (j['size'] as num?)?.toInt() ?? 0,
         downloads: (j['downloads'] as num?)?.toInt() ?? 0,
+        seeders: (j['seeders'] as num?)?.toInt() ?? 0,
         torrentUrl: j['torrentUrl'] as String? ?? '',
         magnetUri: j['magnetUri'] as String? ?? '',
         infoHash: j['infoHash'] as String? ?? '',

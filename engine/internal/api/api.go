@@ -608,9 +608,10 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	source := r.URL.Query().Get("source")
 	category := r.URL.Query().Get("category")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
 	defer cancel()
-	items, err := s.mgr.SearchTorrents(ctx, q, source, category, limit)
+	items, err := s.mgr.SearchTorrents(ctx, q, source, category, limit, page)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return

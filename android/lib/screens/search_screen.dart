@@ -24,6 +24,7 @@ class _SearchScreenState extends State<SearchScreen> {
     ('archive', 'Archive'),
     ('academic', 'Academic'),
     ('linuxtracker', 'LinuxTracker'),
+    ('custom', 'Custom'),
   ];
 
   static const _categories = <(String, String)>[
@@ -39,10 +40,20 @@ class _SearchScreenState extends State<SearchScreen> {
   String _source = 'all';
   String _category = 'all';
   List<SearchResult> _results = const [];
+  List<Map<String, dynamic>> _indexers = const [];
+  int _page = 1;
+  bool _hasMore = false;
   bool _busy = false;
+  bool _loadingMore = false;
   bool _searched = false;
   String? _error;
   String? _addingKey;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadIndexers();
+  }
 
   @override
   void dispose() {
@@ -50,12 +61,208 @@ class _SearchScreenState extends State<SearchScreen> {
     super.dispose();
   }
 
-  Future<void> _search({String? overrideSource, String? overrideCategory}) async {
+  Future<void> _loadIndexers() async {
+    try {
+      final cfg = await widget.api.getSettings();
+      final raw = cfg['searchIndexers'];
+      if (raw is List && mounted) {
+        setState(() {
+          _indexers = raw
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveIndexers(List<Map<String, dynamic>> next) async {
+    setState(() => _indexers = next);
+    try {
+      await widget.api.saveSettings({'searchIndexers': next});
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = 'Failed to save indexers: $e');
+      }
+    }
+  }
+
+  Future<void> _showIndexersSheet() async {
+    final nameCtrl = TextEditingController();
+    final urlCtrl = TextEditingController();
+    final keyCtrl = TextEditingController();
+    String type = 'torznab';
+
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF0E1424),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => Padding(
+          padding: EdgeInsets.fromLTRB(
+            16,
+            16,
+            16,
+            MediaQuery.of(ctx).viewInsets.bottom + 20,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Custom Torznab / RSS Indexers',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Add your own Jackett/Prowlarr Torznab endpoint or torrent RSS feed to search alongside public catalogs.',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF8EA0C3)),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Name',
+                    hintText: 'Prowlarr',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: urlCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'API or RSS URL',
+                    hintText: 'https://.../api or https://.../rss.xml',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: keyCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'API Key (optional)',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 120,
+                      child: DropdownButtonFormField<String>(
+                        initialValue: type,
+                        isDense: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Type',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        items: const [
+                          DropdownMenuItem(value: 'torznab', child: Text('Torznab')),
+                          DropdownMenuItem(value: 'rss', child: Text('RSS')),
+                        ],
+                        onChanged: (v) => setS(() => type = v ?? 'torznab'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                FilledButton.icon(
+                  onPressed: () async {
+                    final u = urlCtrl.text.trim();
+                    if (u.isEmpty) return;
+                    final next = List<Map<String, dynamic>>.from(_indexers)
+                      ..add({
+                        'id': 'ix-${DateTime.now().millisecondsSinceEpoch}',
+                        'name': nameCtrl.text.trim().isEmpty ? u : nameCtrl.text.trim(),
+                        'url': u,
+                        'apiKey': keyCtrl.text.trim(),
+                        'type': type,
+                        'enabled': true,
+                      });
+                    await _saveIndexers(next);
+                    nameCtrl.clear();
+                    urlCtrl.clear();
+                    keyCtrl.clear();
+                    setS(() {});
+                  },
+                  icon: const Icon(Icons.add),
+                  label: const Text('Add Indexer'),
+                ),
+                if (_indexers.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Divider(),
+                  ..._indexers.map((ix) {
+                    final id = ix['id']?.toString() ?? '';
+                    final enabled = ix['enabled'] == true;
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Checkbox(
+                        value: enabled,
+                        onChanged: (_) async {
+                          final next = _indexers.map((x) {
+                            if (x['id']?.toString() == id) {
+                              return {...x, 'enabled': !enabled};
+                            }
+                            return x;
+                          }).toList();
+                          await _saveIndexers(next);
+                          setS(() {});
+                        },
+                      ),
+                      title: Text(ix['name']?.toString() ?? 'Indexer', maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(
+                        '${(ix['type'] ?? 'torznab').toString().toUpperCase()} · ${ix['url'] ?? ''}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        onPressed: () async {
+                          final next = _indexers.where((x) => x['id']?.toString() != id).toList();
+                          await _saveIndexers(next);
+                          setS(() {});
+                        },
+                      ),
+                    );
+                  }),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _itemKey(SearchResult item) => item.infoHash.isNotEmpty
+      ? item.infoHash.toLowerCase()
+      : (item.torrentUrl.isNotEmpty
+          ? item.torrentUrl.toLowerCase()
+          : (item.magnetUri.isNotEmpty ? item.magnetUri.toLowerCase() : item.title.toLowerCase()));
+
+  Future<void> _search({String? overrideSource, String? overrideCategory, int targetPage = 1}) async {
     final src = overrideSource ?? _source;
     final cat = overrideCategory ?? _category;
+    final append = targetPage > 1;
     setState(() {
-      _busy = true;
-      _searched = true;
+      if (append) {
+        _loadingMore = true;
+      } else {
+        _busy = true;
+        _searched = true;
+      }
       _error = null;
     });
     try {
@@ -63,10 +270,21 @@ class _SearchScreenState extends State<SearchScreen> {
         _ctrl.text.trim(),
         source: src,
         category: cat,
-        limit: 40,
+        limit: 50,
+        page: targetPage,
       );
       if (mounted) {
-        setState(() => _results = items);
+        setState(() {
+          _page = targetPage;
+          _hasMore = items.length >= 10;
+          if (append) {
+            final seen = _results.map(_itemKey).toSet();
+            final extra = items.where((r) => seen.add(_itemKey(r))).toList();
+            _results = [..._results, ...extra];
+          } else {
+            _results = items;
+          }
+        });
       }
     } catch (e) {
       if (mounted) {
@@ -74,15 +292,16 @@ class _SearchScreenState extends State<SearchScreen> {
       }
     } finally {
       if (mounted) {
-        setState(() => _busy = false);
+        setState(() {
+          _busy = false;
+          _loadingMore = false;
+        });
       }
     }
   }
 
   Future<void> _download(SearchResult item) async {
-    final key = item.infoHash.isNotEmpty
-        ? item.infoHash
-        : (item.torrentUrl.isNotEmpty ? item.torrentUrl : item.title);
+    final key = _itemKey(item);
     setState(() {
       _addingKey = key;
       _error = null;
@@ -93,30 +312,30 @@ class _SearchScreenState extends State<SearchScreen> {
             ? 'Datasets'
             : 'General';
     try {
-      if (item.magnetUri.isNotEmpty) {
-        await widget.api.addMagnetOrUrl(
-          magnet: item.magnetUri,
-          category: category,
-          start: true,
-        );
-      } else if (item.torrentUrl.isNotEmpty) {
-        await widget.api.addMagnetOrUrl(
-          url: item.torrentUrl,
-          category: category,
-          start: true,
-        );
-      } else {
+      if (item.torrentUrl.isEmpty && item.magnetUri.isEmpty) {
         throw Exception('Result has no downloadable torrent link');
       }
-      widget.onAdded();
+      // Send BOTH url and magnet so the engine tries the fast .torrent file first
+      // and automatically falls back to magnet if the HTTP fetch fails.
+      await widget.api.addMagnetOrUrl(
+        url: item.torrentUrl.isNotEmpty ? item.torrentUrl : null,
+        magnet: item.magnetUri.isNotEmpty ? item.magnetUri : null,
+        category: category,
+        start: true,
+      );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Started downloading: ${item.title}')),
         );
       }
+      widget.onAdded();
     } catch (e) {
+      final msg = 'Failed to add: $e';
       if (mounted) {
-        setState(() => _error = 'Failed to add: $e');
+        setState(() => _error = msg);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg), backgroundColor: const Color(0xFFB91C1C)),
+        );
       }
     } finally {
       if (mounted) {
@@ -133,6 +352,8 @@ class _SearchScreenState extends State<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final activeIndexers = _indexers.where((i) => i['enabled'] == true).length;
+
     return ListView(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
       children: [
@@ -142,28 +363,32 @@ class _SearchScreenState extends State<SearchScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Row(
+                Row(
                   children: [
-                    Icon(Icons.travel_explore_rounded, color: Color(0xFF38BDF8), size: 20),
-                    SizedBox(width: 8),
-                    Expanded(
+                    const Icon(Icons.travel_explore_rounded, color: Color(0xFF38BDF8), size: 20),
+                    const SizedBox(width: 8),
+                    const Expanded(
                       child: Text(
-                        'Search Public Torrents Only',
+                        'Search Torrents & Indexers',
                         style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
                       ),
                     ),
+                    TextButton.icon(
+                      onPressed: _showIndexersSheet,
+                      icon: const Icon(Icons.tune_rounded, size: 16),
+                      label: Text('Indexers ($activeIndexers)', style: const TextStyle(fontSize: 12)),
+                    ),
                   ],
                 ),
-                const SizedBox(height: 4),
                 const Text(
-                  'Internet Archive BitTorrent, Academic Torrents & LinuxTracker.',
-                  style: TextStyle(fontSize: 12, color: Color(0xFF8EA0C3)),
+                  'Internet Archive, Academic Torrents (3,700+), LinuxTracker & your custom Torznab/RSS indexers.',
+                  style: TextStyle(fontSize: 11.5, color: Color(0xFF8EA0C3)),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: _ctrl,
                   textInputAction: TextInputAction.search,
-                  onSubmitted: (_) => _search(),
+                  onSubmitted: (_) => _search(targetPage: 1),
                   decoration: InputDecoration(
                     prefixIcon: const Icon(Icons.search, size: 18),
                     suffixIcon: _ctrl.text.isNotEmpty
@@ -175,7 +400,7 @@ class _SearchScreenState extends State<SearchScreen> {
                             },
                           )
                         : null,
-                    hintText: 'ubuntu, blender, probability…',
+                    hintText: 'ubuntu, blender, python, imagenet…',
                     isDense: true,
                     border: const OutlineInputBorder(),
                   ),
@@ -199,13 +424,13 @@ class _SearchScreenState extends State<SearchScreen> {
                         onChanged: (v) {
                           final next = v ?? 'all';
                           setState(() => _category = next);
-                          if (_searched) _search(overrideCategory: next);
+                          if (_searched) _search(overrideCategory: next, targetPage: 1);
                         },
                       ),
                     ),
                     const SizedBox(width: 8),
                     FilledButton.icon(
-                      onPressed: _busy ? null : () => _search(),
+                      onPressed: _busy ? null : () => _search(targetPage: 1),
                       icon: _busy
                           ? const SizedBox(
                               width: 14,
@@ -229,7 +454,7 @@ class _SearchScreenState extends State<SearchScreen> {
                                 selected: _source == s.$1,
                                 onSelected: (_) {
                                   setState(() => _source = s.$1);
-                                  if (_searched) _search(overrideSource: s.$1);
+                                  if (_searched) _search(overrideSource: s.$1, targetPage: 1);
                                 },
                               ),
                             ))
@@ -257,7 +482,7 @@ class _SearchScreenState extends State<SearchScreen> {
         const SizedBox(height: 10),
         if (!_searched)
           const Padding(
-            padding: EdgeInsets.symmetric(vertical: 42, horizontal: 16),
+            padding: EdgeInsets.symmetric(vertical: 38, horizontal: 16),
             child: Column(
               children: [
                 Icon(Icons.travel_explore_rounded, size: 42, color: Color(0xFF38BDF8)),
@@ -268,7 +493,7 @@ class _SearchScreenState extends State<SearchScreen> {
                 ),
                 SizedBox(height: 4),
                 Text(
-                  'Type a keyword or leave blank and tap Search to browse popular verified torrents.',
+                  'Try ubuntu, blender, or python — or tap Indexers above to connect Jackett, Prowlarr, or any RSS torrent feed.',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12, color: Color(0xFF8EA0C3)),
                 ),
@@ -298,7 +523,8 @@ class _SearchScreenState extends State<SearchScreen> {
                 Text('No matching torrents found', style: TextStyle(fontWeight: FontWeight.w600)),
                 SizedBox(height: 4),
                 Text(
-                  'Try a broader keyword or switch to All Sources.',
+                  'Try a broader keyword, switch to All Sources, or add a custom Torznab/RSS indexer.',
+                  textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12, color: Color(0xFF8EA0C3)),
                 ),
               ],
@@ -313,15 +539,21 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
           ),
           ..._results.map((item) => _resultCard(item)),
+          if (_hasMore)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: OutlinedButton(
+                onPressed: _loadingMore ? null : () => _search(targetPage: _page + 1),
+                child: Text(_loadingMore ? 'Loading more…' : 'Load more results'),
+              ),
+            ),
         ],
       ],
     );
   }
 
   Widget _resultCard(SearchResult item) {
-    final key = item.infoHash.isNotEmpty
-        ? item.infoHash
-        : (item.torrentUrl.isNotEmpty ? item.torrentUrl : item.title);
+    final key = _itemKey(item);
     final isAdding = _addingKey == key;
 
     return Card(
@@ -347,8 +579,10 @@ class _SearchScreenState extends State<SearchScreen> {
                   _badge(item.category, const Color(0x1FFFFFFF), const Color(0xFFCBD5E1)),
                 if (item.size > 0)
                   _badge(formatBytes(item.size), const Color(0x1FFFFFFF), const Color(0xFFFCD34D)),
+                if (item.seeders > 0)
+                  _badge('${item.seeders} seeds', const Color(0x2610B981), const Color(0xFF6EE7B7)),
                 if (item.downloads > 0)
-                  _badge('${_formatCount(item.downloads)} dl', const Color(0x2610B981), const Color(0xFF6EE7B7)),
+                  _badge('${_formatCount(item.downloads)} dl', const Color(0x1FFFFFFF), const Color(0xFFA5B4FC)),
               ],
             ),
             const SizedBox(height: 8),

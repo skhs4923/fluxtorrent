@@ -141,8 +141,9 @@ class LocalApiServer(
                     val q = query["q"] ?: ""
                     val src = query["source"] ?: "all"
                     val cat = query["category"] ?: "all"
-                    val lim = query["limit"]?.toIntOrNull() ?: 40
-                    writeJsonArray(out, 200, engine.searchTorrents(q, src, cat, lim))
+                    val lim = query["limit"]?.toIntOrNull() ?: 50
+                    val page = query["page"]?.toIntOrNull() ?: 1
+                    writeJsonArray(out, 200, engine.searchTorrents(q, src, cat, lim, page))
                 }
                 method == "GET" && path == "/api/rss" -> writeJsonArray(out, 200, engine.listRss())
                 method == "POST" && path == "/api/rss" -> {

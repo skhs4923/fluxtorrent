@@ -202,17 +202,19 @@ class FluxApiClient {
     String query, {
     String source = 'all',
     String category = 'all',
-    int limit = 40,
+    int limit = 50,
+    int page = 1,
   }) async {
     final qs = Uri(queryParameters: {
       'q': query,
       'source': source,
       'category': category,
       'limit': '$limit',
+      'page': '$page',
     }).query;
     final res = await http
         .get(_uri('/api/search?$qs'), headers: _headers())
-        .timeout(const Duration(seconds: 22));
+        .timeout(const Duration(seconds: 24));
     if (res.statusCode >= 400) {
       throw Exception('Search failed: HTTP ${res.statusCode}');
     }

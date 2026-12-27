@@ -31,6 +31,15 @@ type RSSFeed struct {
 	SeenGUIDs   []string `json:"seenGuids,omitempty"`
 }
 
+type SearchIndexer struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	APIKey  string `json:"apiKey,omitempty"`
+	Type    string `json:"type"` // "torznab" or "rss"
+	Enabled bool   `json:"enabled"`
+}
+
 type Config struct {
 	DataDir             string       `json:"dataDir"`
 	StateDir            string       `json:"stateDir"`
@@ -52,14 +61,15 @@ type Config struct {
 	EncryptionMode    string `json:"encryptionMode"` // "prefer", "require", "disable"
 	SeedEnabled       bool   `json:"seedEnabled"`
 
-	MaxActiveDownloads int      `json:"maxActiveDownloads"`
-	MaxActiveUploads   int      `json:"maxActiveUploads"`
-	MaxRatio           float64  `json:"maxRatio"`       // 0 = unlimited
-	MaxSeedMinutes     int      `json:"maxSeedMinutes"` // 0 = unlimited
-	MaxConnsPerTorrent int      `json:"maxConnsPerTorrent"`
-	Categories         []string `json:"categories"`
-	DefaultTrackers    []string `json:"defaultTrackers"`
-	RSSFeeds           []RSSFeed `json:"rssFeeds"`
+	MaxActiveDownloads int             `json:"maxActiveDownloads"`
+	MaxActiveUploads   int             `json:"maxActiveUploads"`
+	MaxRatio           float64         `json:"maxRatio"`       // 0 = unlimited
+	MaxSeedMinutes     int             `json:"maxSeedMinutes"` // 0 = unlimited
+	MaxConnsPerTorrent int             `json:"maxConnsPerTorrent"`
+	Categories         []string        `json:"categories"`
+	DefaultTrackers    []string        `json:"defaultTrackers"`
+	RSSFeeds           []RSSFeed       `json:"rssFeeds"`
+	SearchIndexers     []SearchIndexer `json:"searchIndexers"`
 
 	AuthEnabled  bool   `json:"authEnabled"`
 	AuthUsername string `json:"authUsername"`
@@ -102,6 +112,7 @@ func Default(baseDir string) *Config {
 		Categories:         []string{"General", "Linux & OS", "Datasets", "Media", "Backups", "Archives"},
 		DefaultTrackers:    []string{},
 		RSSFeeds:           []RSSFeed{},
+		SearchIndexers:     []SearchIndexer{},
 		AuthEnabled:        false,
 		AuthUsername:       "admin",
 		APIToken:           "",

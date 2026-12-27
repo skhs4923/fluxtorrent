@@ -186,12 +186,13 @@ export const api = {
       method: 'POST',
     }),
 
-  search: (query: string, source = 'all', category = 'all', limit = 40) => {
+  search: (query: string, source = 'all', category = 'all', limit = 50, page = 1) => {
     const params = new URLSearchParams({
       q: query,
       source,
       category,
       limit: String(limit),
+      page: String(page),
     });
     return req<import('./types').SearchResult[]>(`/api/search?${params.toString()}`);
   },

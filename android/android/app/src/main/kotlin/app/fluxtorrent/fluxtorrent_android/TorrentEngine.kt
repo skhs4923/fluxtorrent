@@ -39,10 +39,15 @@ import java.util.regex.Pattern
 
 class TorrentEngine(private val context: Context) {
     companion object {
-        const val ENGINE_VERSION = "1.3.0-android"
+        const val ENGINE_VERSION = "1.3.1-android"
         const val LOCAL_PORT = 18080
         private const val DHT_BOOTSTRAP_NODES =
             "dht.libtorrent.org:25401,router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.aelitis.com:6881"
+        private val DEFAULT_PUBLIC_TRACKERS = listOf(
+            "udp://tracker.opentrackr.org:1337/announce",
+            "udp://open.stealth.si:80/announce",
+            "udp://tracker.torrent.eu.org:451/announce"
+        )
     }
 
     private data class CachedSearchFeed(val fetchedAtMs: Long, val items: List<JSONObject>)
@@ -115,6 +120,7 @@ class TorrentEngine(private val context: Context) {
         put("categories", JSONArray(listOf("General", "Linux & OS", "Datasets", "Media", "Backups", "Archives")))
         put("defaultTrackers", JSONArray())
         put("rssFeeds", JSONArray())
+        put("searchIndexers", JSONArray())
         put("authEnabled", false)
         put("authUsername", "admin")
         put("scheduler", JSONObject().apply {
@@ -590,29 +596,34 @@ class TorrentEngine(private val context: Context) {
             }
         }
 
+        if (url.isNotEmpty()) {
+            try {
+                val raw = httpGetLimited(url, 20 * 1024 * 1024)
+                if (raw.isEmpty() || raw[0] != 'd'.code.toByte()) {
+                    throw IllegalStateException("URL did not return a valid .torrent file")
+                }
+                return addTorrentBytes(raw, category, tags, sequential, start)
+            } catch (e: Exception) {
+                if (magnet.isEmpty()) throw e
+            }
+        }
+
         if (magnet.isNotEmpty()) {
-            require(magnet.lowercase().startsWith("magnet:?")) { "Invalid magnet URI" }
+            val mag = if (!magnet.lowercase().contains("&tr=") && !magnet.lowercase().contains("?tr=")) {
+                magnet + DEFAULT_PUBLIC_TRACKERS.joinToString("") { "&tr=${URLEncoder.encode(it, "UTF-8")}" }
+            } else magnet
+            require(mag.lowercase().startsWith("magnet:?")) { "Invalid magnet URI" }
             var flags = TorrentFlags.AUTO_MANAGED
             if (sequential) flags = flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             if (!start) flags = flags.or_(TorrentFlags.PAUSED)
-            session.download(magnet, downloadDir, flags)
-            val hash = extractBtih(magnet)
+            session.download(mag, downloadDir, flags)
+            val hash = extractBtih(mag)
             if (hash.isNotEmpty()) {
-                val meta = Meta(infoHash = hash, magnet = magnet, category = category, tags = tags, sequential = sequential, paused = !start)
+                val meta = Meta(infoHash = hash, magnet = mag, category = category, tags = tags, sequential = sequential, paused = !start)
                 metas[hash] = meta
                 saveMetas()
             }
             return JSONObject().put("ok", true).put("infoHash", hash)
-        }
-
-        if (url.isNotEmpty()) {
-            val conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 15000
-            conn.readTimeout = 20000
-            conn.setRequestProperty("User-Agent", "FluxTorrent/$ENGINE_VERSION")
-            if (conn.responseCode >= 400) throw IllegalStateException("HTTP ${conn.responseCode} fetching .torrent URL")
-            val raw = conn.inputStream.use { it.readBytes() }
-            return addTorrentBytes(raw, category, tags, sequential, start)
         }
 
         throw IllegalArgumentException("Provide a magnet URI or .torrent URL")
@@ -895,65 +906,98 @@ class TorrentEngine(private val context: Context) {
 
     private fun safeNextText(p: XmlPullParser): String = try { p.nextText() ?: "" } catch (_: Exception) { "" }
 
-    fun searchTorrents(query: String, source: String, category: String, limit: Int): JSONArray {
+    private fun buildMagnetUri(hash: String, title: String): String {
+        val h = hash.trim().lowercase()
+        if (h.length != 40) return ""
+        val sb = StringBuilder("magnet:?xt=urn:btih:").append(h)
+        if (title.isNotBlank()) {
+            sb.append("&dn=").append(URLEncoder.encode(title.trim(), "UTF-8"))
+        }
+        for (tr in DEFAULT_PUBLIC_TRACKERS) {
+            sb.append("&tr=").append(URLEncoder.encode(tr, "UTF-8"))
+        }
+        return sb.toString()
+    }
+
+    fun searchTorrents(query: String, source: String, category: String, limit: Int, page: Int = 1): JSONArray {
         val q = query.trim()
         val src = source.trim().lowercase().ifEmpty { "all" }
         val cat = category.trim().lowercase().ifEmpty { "all" }
-        val lim = if (limit <= 0 || limit > 100) 40 else limit
+        val lim = if (limit <= 0 || limit > 100) 50 else limit
+        val pg = if (page <= 0) 1 else page
 
-        val futures = mutableListOf<Future<List<JSONObject>>>()
+        val futures = mutableListOf<Pair<Int, Future<List<JSONObject>>>>()
         if (src == "all" || src == "archive") {
-            futures.add(ioExec.submit<List<JSONObject>> {
-                try { searchInternetArchive(q, cat, lim) } catch (_: Exception) { emptyList() }
+            futures.add(1 to ioExec.submit<List<JSONObject>> {
+                try { searchInternetArchive(q, cat, lim, pg) } catch (_: Exception) { emptyList() }
             })
         }
         if (src == "all" || src == "academic") {
-            futures.add(ioExec.submit<List<JSONObject>> {
-                try { searchAcademicTorrents(q, cat) } catch (_: Exception) { emptyList() }
+            futures.add(2 to ioExec.submit<List<JSONObject>> {
+                try { searchAcademicTorrents(q, cat, pg) } catch (_: Exception) { emptyList() }
             })
         }
         if (src == "all" || src == "linuxtracker") {
-            futures.add(ioExec.submit<List<JSONObject>> {
-                try { searchLinuxTracker(q, cat) } catch (_: Exception) { emptyList() }
+            futures.add(3 to ioExec.submit<List<JSONObject>> {
+                try { searchLinuxTracker(q, cat, pg) } catch (_: Exception) { emptyList() }
             })
         }
-
-        val combined = mutableListOf<JSONObject>()
-        for (f in futures) {
-            try {
-                combined.addAll(f.get(15, TimeUnit.SECONDS))
-            } catch (_: Exception) {
+        if (src == "all" || src == "custom") {
+            val indexers = synchronized(settingsLock) {
+                settings.optJSONArray("searchIndexers")?.let { JSONArray(it.toString()) } ?: JSONArray()
+            }
+            for (i in 0 until indexers.length()) {
+                val ix = indexers.optJSONObject(i) ?: continue
+                if (!ix.optBoolean("enabled", true)) continue
+                val ixUrl = ix.optString("url", "").trim()
+                if (ixUrl.isEmpty()) continue
+                futures.add((10 + i) to ioExec.submit<List<JSONObject>> {
+                    try { searchCustomIndexer(ix, q, lim) } catch (_: Exception) { emptyList() }
+                })
             }
         }
 
+        val buckets = mutableListOf<Pair<Int, List<JSONObject>>>()
+        for ((ord, f) in futures) {
+            try {
+                val items = f.get(15, TimeUnit.SECONDS)
+                if (items.isNotEmpty()) buckets.add(ord to items)
+            } catch (_: Exception) {
+            }
+        }
+        buckets.sortBy { it.first }
+
+        // Round-robin interleave so no single source buries the others when source=all.
         val seen = HashSet<String>()
-        val filtered = mutableListOf<JSONObject>()
-        for (it in combined) {
-            val tUrl = it.optString("torrentUrl", "")
-            val mag = it.optString("magnetUri", "")
-            if (tUrl.isEmpty() && mag.isEmpty()) continue
-            val key = it.optString("infoHash", "").ifEmpty { tUrl }.lowercase()
-            if (!seen.add(key)) continue
-            filtered.add(it)
-        }
-
-        filtered.sortWith { a, b ->
-            val dlCmp = b.optLong("downloads", 0L).compareTo(a.optLong("downloads", 0L))
-            if (dlCmp != 0) dlCmp else b.optLong("size", 0L).compareTo(a.optLong("size", 0L))
-        }
-
         val out = JSONArray()
-        val count = minOf(filtered.size, lim)
-        for (i in 0 until count) out.put(filtered[i])
+        val maxLen = buckets.maxOfOrNull { it.second.size } ?: 0
+        outer@ for (round in 0 until maxLen) {
+            for ((_, items) in buckets) {
+                if (round >= items.size) continue
+                val item = items[round]
+                val tUrl = item.optString("torrentUrl", "")
+                val mag = item.optString("magnetUri", "")
+                if (tUrl.isEmpty() && mag.isEmpty()) continue
+                val key = item.optString("infoHash", "").ifEmpty { tUrl.ifEmpty { mag } }.lowercase()
+                if (!seen.add(key)) continue
+                out.put(item)
+                if (out.length() >= lim) break@outer
+            }
+        }
         return out
     }
 
-    private fun searchInternetArchive(query: String, category: String, limit: Int): List<JSONObject> {
-        val rows = minOf(limit, 30)
-        val clauses = mutableListOf("format:\"Archive BitTorrent\"", "NOT mediatype:collection")
+    private fun searchInternetArchive(query: String, category: String, limit: Int, page: Int): List<JSONObject> {
+        val rows = minOf(limit, 40)
+        // Exclude access-restricted-item:true so Archive.org does not return HTTP 401 on download.
+        val clauses = mutableListOf(
+            "format:\"Archive BitTorrent\"",
+            "NOT mediatype:collection",
+            "NOT access-restricted-item:true"
+        )
         if (query.isNotEmpty()) {
             val safe = query.replace("\"", " ")
-            clauses.add("title:($safe)")
+            clauses.add("(title:($safe) OR identifier:($safe) OR subject:($safe))")
         }
         when (category) {
             "software", "iso", "linux" -> clauses.add("mediatype:software")
@@ -964,8 +1008,8 @@ class TorrentEngine(private val context: Context) {
         }
         val qEnc = URLEncoder.encode(clauses.joinToString(" AND "), "UTF-8")
         val apiUrl = "https://archive.org/advancedsearch.php?q=$qEnc" +
-            "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=item_size&fl%5B%5D=mediatype&fl%5B%5D=downloads&fl%5B%5D=date" +
-            "&sort%5B%5D=downloads+desc&rows=$rows&output=json"
+            "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=item_size&fl%5B%5D=mediatype&fl%5B%5D=downloads&fl%5B%5D=btih&fl%5B%5D=date" +
+            "&sort%5B%5D=downloads+desc&rows=$rows&page=$page&output=json"
         val body = httpGetLimited(apiUrl, 4 * 1024 * 1024)
         val root = JSONObject(String(body, Charsets.UTF_8))
         val docs = root.optJSONObject("response")?.optJSONArray("docs") ?: return emptyList()
@@ -977,13 +1021,18 @@ class TorrentEngine(private val context: Context) {
             if (id.isEmpty()) continue
             val title = d.optString("title", "").trim().ifEmpty { id }
             val esc = URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+            val hash = d.optString("btih", "").trim().lowercase().let { if (it.length == 40) it else "" }
+            val mag = buildMagnetUri(hash, title)
             out.add(JSONObject().apply {
                 put("title", title)
                 put("source", "Internet Archive")
                 put("category", d.optString("mediatype", ""))
                 put("size", d.optLong("item_size", 0L))
                 put("downloads", d.optLong("downloads", 0L))
+                put("seeders", 0)
+                if (hash.isNotEmpty()) put("infoHash", hash)
                 put("torrentUrl", "https://archive.org/download/$esc/${esc}_archive.torrent")
+                if (mag.isNotEmpty()) put("magnetUri", mag)
                 put("detailsUrl", "https://archive.org/details/$esc")
                 put("date", d.optString("date", ""))
             })
@@ -991,12 +1040,12 @@ class TorrentEngine(private val context: Context) {
         return out
     }
 
-    private fun searchAcademicTorrents(query: String, category: String): List<JSONObject> {
+    private fun searchAcademicTorrents(query: String, category: String, page: Int): List<JSONObject> {
         val items = cachedSearchFeed("academic", 30L * 60L * 1000L) {
             val data = httpGetLimited("https://academictorrents.com/database.xml", 12 * 1024 * 1024)
             parseAcademicXml(data)
         }
-        return filterSearchItems(items, query, category, 25)
+        return filterSearchItemsPage(items, query, category, 25, page)
     }
 
     private fun parseAcademicXml(bytes: ByteArray): List<JSONObject> {
@@ -1034,16 +1083,16 @@ class TorrentEngine(private val context: Context) {
                     if (tag == "item" && inItem) {
                         inItem = false
                         if (infoHash.length == 40 && title.isNotEmpty()) {
-                            val dnEnc = URLEncoder.encode(title, "UTF-8")
                             out.add(JSONObject().apply {
                                 put("title", title)
                                 put("source", "Academic Torrents")
                                 put("category", category)
                                 put("size", size)
                                 put("downloads", 0L)
+                                put("seeders", 0)
                                 put("infoHash", infoHash)
                                 put("torrentUrl", "https://academictorrents.com/download/$infoHash.torrent")
-                                put("magnetUri", "magnet:?xt=urn:btih:$infoHash&dn=$dnEnc")
+                                put("magnetUri", buildMagnetUri(infoHash, title))
                                 put("detailsUrl", link)
                                 put("date", pubDate)
                             })
@@ -1056,30 +1105,83 @@ class TorrentEngine(private val context: Context) {
         return out
     }
 
-    private fun searchLinuxTracker(query: String, category: String): List<JSONObject> {
+    private fun searchLinuxTracker(query: String, category: String, page: Int): List<JSONObject> {
         if (category != "all" && category != "software" && category != "iso" && category != "linux") {
             return emptyList()
         }
-        val items = cachedSearchFeed("linuxtracker", 10L * 60L * 1000L) {
-            val data = httpGetLimited("https://rss.linuxtracker.org/feed.xml", 4 * 1024 * 1024)
-            parseLinuxTrackerXml(data)
+        val params = mutableListOf<String>()
+        if (query.isNotEmpty()) params.add("q=${URLEncoder.encode(query, "UTF-8")}")
+        if (page > 1) params.add("page=$page")
+        val target = "https://linuxtracker.org/torrents/" + if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+        val html = String(httpGetLimited(target, 4 * 1024 * 1024), Charsets.UTF_8)
+
+        val rowRegex = Regex("<tr[^>]*>(.*?)</tr>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val linkRegex = Regex("<a[^>]*class=\"torrent-name\"[^>]*href=\"/torrents/([a-fA-F0-9]{40})/\"[^>]*>(.*?)</a>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val catRegex = Regex("<span[^>]*class=\"category-badge\"[^>]*>(.*?)</span>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val strongRegex = Regex("<strong>\\s*(\\d+)\\s*</strong>", RegexOption.IGNORE_CASE)
+        val tagRegex = Regex("<[^>]+>")
+
+        val out = mutableListOf<JSONObject>()
+        for (row in rowRegex.findAll(html)) {
+            val cell = row.groupValues[1]
+            val lm = linkRegex.find(cell) ?: continue
+            val hash = lm.groupValues[1].lowercase()
+            val title = unescapeHtml(lm.groupValues[2].replace(tagRegex, "")).trim()
+            if (title.isEmpty()) continue
+            val cat = catRegex.find(cell)?.groupValues?.get(1)?.replace(tagRegex, "")?.let { unescapeHtml(it).trim() }?.ifEmpty { "Linux ISO" } ?: "Linux ISO"
+            val size = parseHumanSize(cell)
+            val nums = strongRegex.findAll(cell).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+            val seeders = if (nums.isNotEmpty()) nums[0] else 0
+            val downloads = if (nums.size >= 3) nums[2].toLong() else 0L
+            out.add(JSONObject().apply {
+                put("title", title)
+                put("source", "LinuxTracker")
+                put("category", cat)
+                put("size", size)
+                put("seeders", seeders)
+                put("downloads", downloads)
+                put("infoHash", hash)
+                put("torrentUrl", "https://linuxtracker.org/torrents/$hash/download/")
+                put("magnetUri", buildMagnetUri(hash, title))
+                put("detailsUrl", "https://linuxtracker.org/torrents/$hash/")
+            })
+            if (out.size >= 25) break
         }
-        return filterSearchItems(items, query, "all", 25)
+        return out
     }
 
-    private fun parseLinuxTrackerXml(bytes: ByteArray): List<JSONObject> {
+    private fun searchCustomIndexer(ix: JSONObject, query: String, limit: Int): List<JSONObject> {
+        val baseUrl = ix.optString("url", "").trim()
+        if (baseUrl.isEmpty()) return emptyList()
+        val type = ix.optString("type", "torznab").lowercase()
+        val apiKey = ix.optString("apiKey", "").trim()
+        val srcName = ix.optString("name", "").trim().ifEmpty { "Custom Indexer" }
+        val reqUrl = if (type == "torznab") {
+            val sep = if (baseUrl.contains("?")) "&" else "?"
+            val sb = StringBuilder(baseUrl).append(sep).append("t=search&q=").append(URLEncoder.encode(query, "UTF-8"))
+            if (apiKey.isNotEmpty()) sb.append("&apikey=").append(URLEncoder.encode(apiKey, "UTF-8"))
+            sb.toString()
+        } else baseUrl
+
+        val bytes = httpGetLimited(reqUrl, 8 * 1024 * 1024)
         val out = mutableListOf<JSONObject>()
-        val factory = XmlPullParserFactory.newInstance()
+        val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
         val parser = factory.newPullParser()
         parser.setInput(ByteArrayInputStream(bytes), "UTF-8")
+
         var inItem = false
         var title = ""
         var link = ""
         var guid = ""
+        var comments = ""
         var category = ""
         var pubDate = ""
+        var size = 0L
+        var seeders = 0
         var enclosureUrl = ""
-        var enclosureLen = 0L
+        var magnet = ""
+        var infoHash = ""
+
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
             val tag = parser.name?.lowercase() ?: ""
@@ -1087,18 +1189,30 @@ class TorrentEngine(private val context: Context) {
                 XmlPullParser.START_TAG -> {
                     if (tag == "item") {
                         inItem = true
-                        title = ""; link = ""; guid = ""; category = ""; pubDate = ""
-                        enclosureUrl = ""; enclosureLen = 0L
+                        title = ""; link = ""; guid = ""; comments = ""; category = ""; pubDate = ""
+                        size = 0L; seeders = 0; enclosureUrl = ""; magnet = ""; infoHash = ""
                     } else if (inItem) {
                         when (tag) {
                             "title" -> title = safeNextText(parser).trim()
                             "link" -> link = safeNextText(parser).trim()
-                            "guid" -> guid = safeNextText(parser).trim().lowercase()
+                            "guid" -> guid = safeNextText(parser).trim()
+                            "comments" -> comments = safeNextText(parser).trim()
                             "category" -> category = safeNextText(parser).trim()
                             "pubdate" -> pubDate = safeNextText(parser).trim()
+                            "size" -> size = safeNextText(parser).trim().toLongOrNull() ?: size
                             "enclosure" -> {
-                                enclosureUrl = parser.getAttributeValue(null, "url")?.trim() ?: ""
-                                enclosureLen = parser.getAttributeValue(null, "length")?.trim()?.toLongOrNull() ?: 0L
+                                enclosureUrl = parser.getAttributeValue(null, "url")?.trim() ?: enclosureUrl
+                                if (size == 0L) size = parser.getAttributeValue(null, "length")?.trim()?.toLongOrNull() ?: 0L
+                            }
+                            "attr" -> {
+                                val name = parser.getAttributeValue(null, "name")?.lowercase() ?: ""
+                                val value = parser.getAttributeValue(null, "value")?.trim() ?: ""
+                                when (name) {
+                                    "magneturl" -> if (magnet.isEmpty()) magnet = value
+                                    "infohash" -> if (value.length == 40) infoHash = value.lowercase()
+                                    "seeders" -> seeders = value.toIntOrNull() ?: seeders
+                                    "size" -> if (size == 0L) size = value.toLongOrNull() ?: 0L
+                                }
                             }
                         }
                     }
@@ -1106,17 +1220,25 @@ class TorrentEngine(private val context: Context) {
                 XmlPullParser.END_TAG -> {
                     if (tag == "item" && inItem) {
                         inItem = false
-                        if (enclosureUrl.isNotEmpty() && title.isNotEmpty()) {
-                            val hash = if (guid.length == 40) guid else ""
+                        var tUrl = enclosureUrl.ifEmpty { link }
+                        if (tUrl.lowercase().startsWith("magnet:")) {
+                            if (magnet.isEmpty()) magnet = tUrl
+                            tUrl = ""
+                        }
+                        if (infoHash.isEmpty() && guid.length == 40) infoHash = guid.lowercase()
+                        if (magnet.isEmpty() && infoHash.isNotEmpty()) magnet = buildMagnetUri(infoHash, title)
+                        if (title.isNotEmpty() && (tUrl.isNotEmpty() || magnet.isNotEmpty())) {
                             out.add(JSONObject().apply {
                                 put("title", title)
-                                put("source", "LinuxTracker")
-                                put("category", category.ifEmpty { "Linux ISO" })
-                                put("size", enclosureLen)
+                                put("source", srcName)
+                                put("category", category)
+                                put("size", size)
                                 put("downloads", 0L)
-                                if (hash.isNotEmpty()) put("infoHash", hash)
-                                put("torrentUrl", enclosureUrl)
-                                put("detailsUrl", link)
+                                put("seeders", seeders)
+                                if (infoHash.isNotEmpty()) put("infoHash", infoHash)
+                                if (tUrl.isNotEmpty()) put("torrentUrl", tUrl)
+                                if (magnet.isNotEmpty()) put("magnetUri", magnet)
+                                put("detailsUrl", comments)
                                 put("date", pubDate)
                             })
                         }
@@ -1125,7 +1247,27 @@ class TorrentEngine(private val context: Context) {
             }
             event = parser.next()
         }
-        return out
+        return if (type == "rss") filterSearchItemsPage(out, query, "all", limit, 1) else out.take(limit)
+    }
+
+    private fun unescapeHtml(s: String): String = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+
+    private fun parseHumanSize(s: String): Long {
+        val m = Regex("(\\d+(?:\\.\\d+)?)\\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)", RegexOption.IGNORE_CASE).find(s) ?: return 0L
+        val v = m.groupValues[1].toDoubleOrNull() ?: return 0L
+        return when (m.groupValues[2].uppercase()) {
+            "TB", "TIB" -> (v * 1024 * 1024 * 1024 * 1024).toLong()
+            "GB", "GIB" -> (v * 1024 * 1024 * 1024).toLong()
+            "MB", "MIB" -> (v * 1024 * 1024).toLong()
+            "KB", "KIB" -> (v * 1024).toLong()
+            else -> v.toLong()
+        }
     }
 
     private fun cachedSearchFeed(key: String, ttlMs: Long, fetch: () -> List<JSONObject>): List<JSONObject> {
@@ -1141,9 +1283,9 @@ class TorrentEngine(private val context: Context) {
         return fresh
     }
 
-    private fun filterSearchItems(items: List<JSONObject>, query: String, category: String, max: Int): List<JSONObject> {
+    private fun filterSearchItemsPage(items: List<JSONObject>, query: String, category: String, pageSize: Int, page: Int): List<JSONObject> {
         val terms = query.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val out = mutableListOf<JSONObject>()
+        val matches = mutableListOf<JSONObject>()
         for (item in items) {
             val hay = (item.optString("title", "") + " " + item.optString("category", "")).lowercase()
             if (!terms.all { hay.contains(it) }) continue
@@ -1151,38 +1293,51 @@ class TorrentEngine(private val context: Context) {
                 val cLow = item.optString("category", "").lowercase()
                 if (!cLow.contains("data") && !cLow.contains("course") && !cLow.contains("paper")) continue
             }
-            out.add(item)
-            if (out.size >= max) break
+            matches.add(item)
         }
-        return out
+        val start = (page - 1) * pageSize
+        if (start >= matches.size) return emptyList()
+        val end = minOf(start + pageSize, matches.size)
+        return matches.subList(start, end)
     }
 
     private fun httpGetLimited(urlStr: String, maxBytes: Int): ByteArray {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        conn.instanceFollowRedirects = true
-        conn.connectTimeout = 10000
-        conn.readTimeout = 12000
-        conn.setRequestProperty("User-Agent", "FluxTorrent/$ENGINE_VERSION")
-        try {
-            if (conn.responseCode >= 400) {
-                throw IllegalStateException("HTTP ${conn.responseCode} from $urlStr")
-            }
-            return conn.inputStream.use { input ->
-                val buf = ByteArray(16 * 1024)
-                val baos = java.io.ByteArrayOutputStream()
-                var total = 0
-                while (total < maxBytes) {
-                    val toRead = minOf(buf.size, maxBytes - total)
-                    val n = input.read(buf, 0, toRead)
-                    if (n <= 0) break
-                    baos.write(buf, 0, n)
-                    total += n
+        var current = urlStr
+        for (hop in 0 until 6) {
+            val conn = URL(current).openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 12000
+            conn.readTimeout = 18000
+            conn.setRequestProperty("User-Agent", "FluxTorrent/$ENGINE_VERSION")
+            try {
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")
+                        ?: throw IllegalStateException("Redirect missing Location from $current")
+                    current = URL(URL(current), loc).toString()
+                    continue
                 }
-                baos.toByteArray()
+                if (code >= 400) {
+                    throw IllegalStateException("HTTP $code from $current")
+                }
+                return conn.inputStream.use { input ->
+                    val buf = ByteArray(16 * 1024)
+                    val baos = java.io.ByteArrayOutputStream()
+                    var total = 0
+                    while (total < maxBytes) {
+                        val toRead = minOf(buf.size, maxBytes - total)
+                        val n = input.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        baos.write(buf, 0, n)
+                        total += n
+                    }
+                    baos.toByteArray()
+                }
+            } finally {
+                conn.disconnect()
             }
-        } finally {
-            conn.disconnect()
         }
+        throw IllegalStateException("Too many redirects fetching $urlStr")
     }
 
     private fun restoreTorrents() {

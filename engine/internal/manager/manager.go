@@ -25,7 +25,7 @@ import (
 	"fluxtorrent/internal/config"
 )
 
-const EngineVersion = "1.3.0"
+const EngineVersion = "1.3.1"
 
 type persistedTorrent struct {
 	InfoHash       string            `json:"infoHash"`
@@ -504,6 +504,38 @@ func (m *Manager) AddFromRequest(ctx context.Context, req AddTorrentRequest) (To
 		ExtraTrackers: cleanStrings(extraTrackers),
 	}
 
+	rawURL := strings.TrimSpace(req.URL)
+	if rawURL != "" {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err == nil {
+			httpReq.Header.Set("User-Agent", "FluxTorrent/"+EngineVersion)
+			resp, doErr := (&http.Client{Timeout: 30 * time.Second}).Do(httpReq)
+			if doErr == nil {
+				raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+				resp.Body.Close()
+				if resp.StatusCode < 400 && readErr == nil && len(raw) > 0 && raw[0] == 'd' {
+					if sum, addErr := m.AddFromBytes(raw, meta); addErr == nil {
+						return sum, nil
+					} else if meta.Magnet == "" {
+						return TorrentSummary{}, addErr
+					}
+				} else if meta.Magnet == "" {
+					if resp.StatusCode >= 400 {
+						return TorrentSummary{}, fmt.Errorf("HTTP %d fetching .torrent URL", resp.StatusCode)
+					}
+					if readErr != nil {
+						return TorrentSummary{}, readErr
+					}
+					return TorrentSummary{}, errors.New("URL did not return a valid .torrent file")
+				}
+			} else if meta.Magnet == "" {
+				return TorrentSummary{}, fmt.Errorf("fetch .torrent URL: %w", doErr)
+			}
+		} else if meta.Magnet == "" {
+			return TorrentSummary{}, err
+		}
+	}
+
 	if meta.Magnet != "" {
 		if !strings.HasPrefix(strings.ToLower(meta.Magnet), "magnet:?") {
 			return TorrentSummary{}, errors.New("invalid magnet URI (must start with magnet:?)")
@@ -514,27 +546,6 @@ func (m *Manager) AddFromRequest(ctx context.Context, req AddTorrentRequest) (To
 		}
 		m.registerTorrent(t, meta, nil)
 		return m.getSummary(t.InfoHash().HexString())
-	}
-
-	if strings.TrimSpace(req.URL) != "" {
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(req.URL), nil)
-		if err != nil {
-			return TorrentSummary{}, err
-		}
-		httpReq.Header.Set("User-Agent", "FluxTorrent/1.0")
-		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(httpReq)
-		if err != nil {
-			return TorrentSummary{}, fmt.Errorf("fetch .torrent URL: %w", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			return TorrentSummary{}, fmt.Errorf("HTTP %d fetching .torrent URL", resp.StatusCode)
-		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
-		if err != nil {
-			return TorrentSummary{}, err
-		}
-		return m.AddFromBytes(raw, meta)
 	}
 
 	return TorrentSummary{}, errors.New("provide a magnet URI, .torrent file, or .torrent URL")
